@@ -34,6 +34,8 @@ class Store:
     manifest: Path | None
     url: str | None = None  # cirra live stores: the loopback audit route
     repository: str | None = None  # cirra stores: the git store id of the revisions Cirra audits
+    token_env: str | None = None  # optional credential reference; never a token value
+    token_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,11 @@ def binding_digest(objective: Objective) -> str:
             "manifest": _private(audit.manifest) if audit.manifest else None,
             "repository": audit.repository,
         }
+        if audit.token_env is not None or audit.token_file is not None:
+            value["audit_store"]["credential"] = {
+                "env": audit.token_env,
+                "file": _private(audit.token_file) if audit.token_file is not None else None,
+            }
     return sha256_hex(canonical(value))
 
 
@@ -166,7 +173,7 @@ def load(path: str | os.PathLike) -> Config:
 
 def _cirra_store(s: dict, what: str, base: Path, claim) -> Store:
     """A cirra audit store: the loopback route when live, recorded responses with a manifest when saved."""
-    _table(s, what, {"alias", "owner", "mode", "url", "path", "manifest", "repository"},
+    _table(s, what, {"alias", "owner", "mode", "url", "path", "manifest", "repository", "token_env", "token_file"},
            {"alias", "owner", "mode", "repository"})
     alias = claim(s["alias"], f"{what}.alias")
     repository = validate_token(s["repository"], f"{what}.repository")
@@ -174,9 +181,20 @@ def _cirra_store(s: dict, what: str, base: Path, claim) -> Store:
         if "url" not in s or "path" in s or "manifest" in s:
             raise ConfigError(f"{what}: a live cirra store names a url and no path or manifest")
         loopback_port(s["url"])
-        return Store(alias, "cirra", None, "live", None, s["url"], repository)
+        if "token_env" in s and "token_file" in s:
+            raise ConfigError(f"{what}: select one credential reference, token_env or token_file")
+        token_env = s.get("token_env")
+        if "token_env" in s and (
+            not isinstance(token_env, str)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env)
+        ):
+            raise ConfigError(f"{what}.token_env must name an environment variable")
+        token_file = _resolve(base, s["token_file"], f"{what}.token_file") if "token_file" in s else None
+        return Store(alias, "cirra", None, "live", None, s["url"], repository, token_env, token_file)
     if s["mode"] != "saved_snapshot":
         raise ConfigError(f"{what}.mode must be live or saved_snapshot")
+    if "token_env" in s or "token_file" in s:
+        raise ConfigError(f"{what}: saved_snapshot does not use a reader credential")
     if "url" in s or "path" not in s or "manifest" not in s:
         raise ConfigError(f"{what}: a saved_snapshot cirra store names a path and a manifest and no url")
     return Store(alias, "cirra", _resolve(base, s["path"], f"{what}.path"), "saved_snapshot",

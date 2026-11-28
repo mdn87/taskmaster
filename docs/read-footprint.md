@@ -13,6 +13,7 @@ This records what Batch 1 actually reads, which owner version it trusts, and how
 | Policy file, when configured | policy | Raw bytes hashed (1 MiB cap), never parsed | no |
 | Chip mappings | taskmaster config | Config only; chip existence is never checked | not a source |
 | Cirra audit route, when an `audit_store` is configured | cirra | `GET` only, to 127.0.0.1: `/healthz`, one `/audits?head=` page (limit 200) per distinct recorded commit, `/audits/<attempt>` per listed attempt and `/gates/<audit>` per audit id; 4 MiB per response, 64 MiB and 2,048 responses per read; a second page for one head is `over_bounds` | no |
+| Explicit Cirra reader credential reference on a live store | operator | One named process environment variable or one private regular file, at most 256 token bytes plus LF/CRLF; only used for the loopback Authorization header, never retained as evidence | no |
 
 Taskmaster never writes into any of these locations. The temporary annotation passed to the owner goes in the system temp directory, and the owner and validators leave a copied store byte-identical. `tests/test_corpus.py` checks this against the real owner and `tests/test_builder.py` checks it against the fake one.
 

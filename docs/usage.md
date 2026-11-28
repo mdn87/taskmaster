@@ -64,6 +64,8 @@ owner = "cirra"
 mode = "live"
 url = "http://127.0.0.1:8797"
 repository = "lugos"
+token_env = "TASKMASTER_CIRRA_READ_TOKEN"
+# Alternatively, use token_file = "/run/credentials/taskmaster.service/cirra-audit-read-token"
 
 [[objectives]]
 namespace = "pilot"
@@ -80,6 +82,34 @@ becomes a `git` revision reference; Taskmaster does not open the repository. A
 `saved_snapshot` store names `path` (recorded route responses) and `manifest`
 instead of `url`; it exists for fixtures. The store is optional: an unreachable
 route leaves the entry `partial` with `optional_source_unavailable` on that source.
+
+For an authenticated Cirra reader, select one credential reference on a live
+store: `token_env` names a process environment variable, or `token_file` names
+a private file (relative paths are resolved against the configuration file).
+Never put the token value in TOML. The client sends it only in the HTTP
+`Authorization: Bearer` header to the validated loopback address. The token must
+have 32–256 ASCII bearer-token characters; provision a dedicated random token,
+not a provider or webhook credential. Files may end with one LF or CRLF, are
+read with a fixed bound, and must be regular files rather than symlinks. On
+POSIX they must be owned by the process user or root, without executable bits,
+group write permission or access for others. On Windows restrict the file ACL
+to the Taskmaster process account and authorized operators.
+
+Omitting both references preserves compatibility with older anonymous readers.
+Once a reference is configured, a missing, unreadable or invalid credential
+fails that optional source without making an anonymous request. HTTP 401/403
+also reports `optional_source_unavailable`; the client never retries without
+authorization. Saved snapshots cannot specify credentials. Credential
+references enter the configuration binding; credential values do not enter
+bindings, logs, exports or recorded evidence. Changing a token does not change
+an objective's identity or stored audit evidence.
+
+For systemd, provision the same dedicated token for Cirra and Taskmaster with
+separate `LoadCredential` runtime copies readable only by each service account.
+Deploy and configure the client before enforcing reader authentication. The
+header is harmless to the previous reader if Cirra is rolled back. Verify the
+authorized Taskmaster read, an unauthorized 401, and the unauthenticated Cirra
+`/healthz` probe after rollout; do not broaden access to unrelated local users.
 
 A revision join reaches `candidate` status, and stays there until an owner record
 confirms it (decision D2). The brief, the morning report and Dias all label a
