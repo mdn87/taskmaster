@@ -547,6 +547,12 @@ separate read-only process, `cirra serve-audit-reads` (unit
 `cirra-audit-reads.service`), on 127.0.0.1:8797. It loads no service
 configuration and no credentials; `serve-webhooks` is unchanged.
 
+Updated 2026-11-28: the separate reader now uses a dedicated local bearer
+credential for private audit routes. Taskmaster supports an explicit
+`token_env` or `token_file` reference on a live Cirra store; neither process
+receives webhook or publishing credentials. The health endpoint remains
+unauthenticated. See [credential setup and rollout](usage.md#cirra-production-audits).
+
 Decided 2026-10-26 (docs/decisions/2026-10-26-open-decisions.md): revision-join
 membership stays `candidate` until an annotation or citing run confirms it; the
 local brief may show handoff note paths in its text rendering only; Cirra does

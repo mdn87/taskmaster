@@ -108,16 +108,51 @@ def read(store: Store, heads: list[str]) -> AuditRead:
 
 # --- transports ----------------------------------------------------------------
 
+def _credential(store: Store) -> str | None:
+    """Read an explicitly configured credential; failure never falls back to anonymous HTTP."""
+    if store.token_env is None and store.token_file is None:
+        return None
+    try:
+        if store.token_env is not None and store.token_file is not None:
+            raise ValueError("ambiguous credential")
+        if store.token_file is not None:
+            if store.token_file.is_symlink():
+                raise ValueError("credential must be a regular file")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(store.token_file, flags), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("credential must be a regular file")
+                if os.name == "posix" and (info.st_uid not in (0, os.getuid()) or info.st_mode & 0o137):
+                    raise ValueError("credential permissions are not private")
+                raw = stream.read(259)
+            if raw.endswith(b"\r\n"):
+                raw = raw[:-2]
+            elif raw.endswith(b"\n"):
+                raw = raw[:-1]
+            token = raw.decode("ascii")
+        else:
+            token = os.environ.get(store.token_env)
+        if not isinstance(token, str) or len(token) > 256 or not re.fullmatch(r"[A-Za-z0-9._~+/-]{32,256}={0,2}", token):
+            raise ValueError("credential is missing or malformed")
+        return token
+    except (OSError, UnicodeError, ValueError):
+        raise SourceError("optional_source_unavailable", "audit reader credential unavailable") from None
+
+
 class _Live:
     captured_at = None
 
     def __init__(self, store: Store):
         self.port = loopback_port(store.url)
+        self.token = _credential(store)
 
     def fetch(self, record_type: str, record_id: str) -> tuple[int, bytes]:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=TIMEOUT_SECONDS)
         try:
-            connection.request("GET", route_path(record_type, record_id))
+            headers = {"Authorization": "Bearer " + self.token} if self.token is not None else {}
+            connection.request("GET", route_path(record_type, record_id), headers=headers)
             response = connection.getresponse()
             return response.status, response.read(MAX_RECORD_BYTES + 1)
         except (OSError, http.client.HTTPException) as exc:
@@ -193,6 +228,8 @@ def _envelope(status: int, body: bytes) -> tuple[object, str, str] | None:
         return None
     if status == 503:
         raise SourceError("optional_source_unavailable", "the audit store is unavailable")
+    if status in (401, 403):
+        raise SourceError("optional_source_unavailable", "audit reader authorization refused")
     if status != 200:
         raise SourceError("optional_source_invalid", f"unexpected route status {status}")
     try:
