@@ -4,7 +4,7 @@ The first release uses fixed contracts and a shared 12-objective export across t
 
 ## Batch 1: executed and passing
 
-Run the suite from the repository root with `PYTHONPATH="src;." py -3.11 -m unittest discover -s tests -t .` on Windows. On macOS or Linux, use `src:.` and `python3`. It passes on Python 3.11 and 3.14 on Windows. Other platforms haven't been tested.
+Run the suite from the repository root with `PYTHONPATH="src;." py -3.11 -m unittest discover -s tests -t .` on Windows. On macOS or Linux, use `src:.` and `python3`. It passes on Python 3.11 and 3.14 on Windows. A Linux run recorded on 2026-11-20 ran 252 tests with 2 skipped and no failures. No macOS run is recorded.
 
 | Plan gate item | Test module |
 |---|---|
@@ -46,5 +46,5 @@ The UI evidence was captured on 2026-10-26 against the live export pulled from t
 
 - The builder can't currently produce `optional_source_invalid`, because policy bytes are hashed, not parsed. The agreement fixture builds that state directly through the merge function.
 - Stores containing private skipped directories are refused before owner projection; see `read-footprint.md`. An explicitly prepared saved corpus is supported, without upgrading its capture time.
-- Windows behavior has been executed. POSIX locking has not been executed in this session.
+- Windows behavior has been executed. The 2026-11-20 Linux run included `test_publication.py`, which publishes through the `flock` branch of `writer_lock` on POSIX.
 - Browser checks exercise the existing web view. They do not prove physical Surface endurance or a hardware touch mapping.
