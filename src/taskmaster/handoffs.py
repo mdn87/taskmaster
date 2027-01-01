@@ -260,7 +260,9 @@ def publish(settings, now, cycle_seconds=0.0):
             if settings.get('context_file'):
                 from . import remote_context
                 snapshot = remote_context.read(settings, now)
-            ledger = load_ledger(state/'handoff-ledger.json')
+            ledger_path = state/'handoff-ledger.json'
+            ledger = load_ledger(ledger_path)
+            events_before = len(ledger['events'])
             pending_path = state/'handoff-acknowledgements.json'
             pending = load_acknowledgements(pending_path, ledger)
             pending_before = dict(pending)
@@ -308,13 +310,14 @@ def publish(settings, now, cycle_seconds=0.0):
                                  'status': aggregate(projected.get(r['namespace']+'/'+r['id'], [])),
                                  'sources': projected.get(r['namespace']+'/'+r['id'], [])} for r in settings['rules']]
             validate(result)
-            watch.atomic_json(state/'handoff-ledger.json', ledger)
+            if not ledger_path.exists() or len(ledger['events']) != events_before:
+                watch.atomic_json(ledger_path, ledger, compact=True, sync=True)
             if pending != pending_before:
                 watch.atomic_json(pending_path, pending)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, publication.PublicationError):
         result = empty(now, 'unavailable', max_age)
-    watch.atomic_json(destination/'handoffs.json', result)
-    watch.atomic_bytes(destination/'handoff-report.md', render(result).encode('utf-8'))
+    watch.atomic_json(destination/'handoffs.json', result, sync=False)
+    watch.atomic_bytes(destination/'handoff-report.md', render(result).encode('utf-8'), sync=False)
     return result
 
 

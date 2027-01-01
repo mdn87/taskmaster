@@ -148,7 +148,14 @@ def publish(settings, now):
         except (OSError, ValueError, KeyError):
             projected[label] = {'status': 'unavailable', 'health': None}
     value = validate_projection({'schema': PROJECTION, 'evaluated_at': now, 'hosts': projected})
-    watch.atomic_json(Path(settings['export']).parent / 'tuan-health.json', value)
+    target = Path(settings['export']).parent / 'tuan-health.json'
+    try:
+        existing = watch.read_json(target) if target.exists() else None
+    except (OSError, ValueError):
+        existing = None
+    if existing is not None and existing.get('schema') == PROJECTION and existing.get('hosts') == projected:
+        return existing
+    watch.atomic_json(target, value, sync=False)
     return value
 
 

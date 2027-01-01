@@ -25,18 +25,20 @@ class WatchError(ValueError):
     pass
 
 
-def atomic_json(path, value):
-    atomic_bytes(path, (json.dumps(value, indent=2, ensure_ascii=True) + '\n').encode('ascii'))
+def atomic_json(path, value, *, compact=False, sync=True):
+    raw = (json.dumps(value, separators=(',', ':'), ensure_ascii=True) if compact else json.dumps(value, indent=2, ensure_ascii=True)) + '\n'
+    atomic_bytes(path, raw.encode('ascii'), sync=sync)
 
 
-def atomic_bytes(path, raw):
+def atomic_bytes(path, raw, *, sync=True):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     with temporary.open('xb') as stream:
         stream.write(raw)
         stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -75,7 +77,7 @@ def normalized(value):
 def load_settings(path, cfg):
     path = Path(path).absolute()
     raw = read_json(path)
-    allowed = {'schema_version', 'source', 'state_dir', 'export', 'interval_seconds', 'rules', 'dias_url', 'handoffs', 'context_file', 'remote_owner', 'tuan_hosts'}
+    allowed = {'schema_version', 'source', 'state_dir', 'export', 'interval_seconds', 'rules', 'dias_url', 'handoffs', 'context_file', 'remote_owner', 'tuan_hosts', 'registry_retention_days', 'registry_max_sessions'}
     if set(raw) - allowed or type(raw.get('schema_version')) is not int or raw['schema_version'] != 1:
         raise WatchError('unsupported watch configuration')
     for key in ('source', 'state_dir', 'export'):
@@ -86,6 +88,14 @@ def load_settings(path, cfg):
     if type(interval) is not int or not 5 <= interval <= 3600:
         raise WatchError('interval_seconds must be 5..3600')
     raw['interval_seconds'] = interval
+    if 'registry_retention_days' in raw:
+        days = raw['registry_retention_days']
+        if type(days) is not int or not 1 <= days <= 3650:
+            raise WatchError('registry_retention_days must be 1..3650')
+    if 'registry_max_sessions' in raw:
+        cap = raw['registry_max_sessions']
+        if type(cap) is not int or not 1 <= cap <= session_registry.MAX_SESSIONS:
+            raise WatchError('registry_max_sessions must be 1..4096')
     if 'dias_url' in raw and not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', raw['dias_url']):
         raise WatchError('Dias must use an explicit IPv4 loopback URL')
     if 'context_file' in raw:
@@ -387,16 +397,22 @@ def project_sessions(settings, now):
     payload = {'schema': 'taskmaster.sessions/v1', 'evaluated_at': now,
                'max_age_seconds': 2 * settings['interval_seconds'] + 10, 'status': status, 'sessions': rows}
     history_path = state / 'session-registry.json'
+    published_registry = Path(settings['export']).parent / 'registry.json'
     try:
-        previous = read_session_registry(history_path)
-        history = session_registry.reconcile(previous, rows, feed_sessions, registry['overrides'], now, status, payload['max_age_seconds'],
-                                             ended=ended, ended_bindings=ended_bindings, live_observed_at=observed_at)
+        previous = read_session_registry(published_registry) or read_session_registry(history_path)
+        history = session_registry.reconcile(
+            previous, rows, feed_sessions, registry['overrides'], now, status, payload['max_age_seconds'],
+            ended=ended, ended_bindings=ended_bindings, live_observed_at=observed_at,
+            retain_days=settings.get('registry_retention_days'),
+            max_sessions=settings.get('registry_max_sessions', session_registry.MAX_SESSIONS),
+        )
     except (ValueError, TypeError, KeyError) as exc:
         raise WatchError('session registry update failed; previous history retained') from exc
-    atomic_json(history_path, history)
-    atomic_json(Path(settings['export']).parent / 'registry.json', history)
-    atomic_bytes(Path(settings['export']).parent / 'session-registry-report.md', session_registry.render(history).encode('utf-8'))
-    atomic_json(Path(settings['export']).parent / 'sessions.json', payload)
+    if not history_path.exists() or session_registry.structural_fingerprint(history) != session_registry.structural_fingerprint(previous):
+        atomic_json(history_path, history, compact=True, sync=True)
+    atomic_json(published_registry, history, compact=True, sync=False)
+    atomic_bytes(Path(settings['export']).parent / 'session-registry-report.md', session_registry.render(history).encode('utf-8'), sync=False)
+    atomic_json(Path(settings['export']).parent / 'sessions.json', payload, sync=False)
     return payload
 
 
@@ -479,13 +495,17 @@ def _tick(cfg, settings, now, owner_cache=None, recover_invalid_export=False):
     rule_map = {(r['namespace'], r['id']): r for r in settings['rules']}
     error = None
     started = time.monotonic()
-    atomic_json(state / 'progress.json', {'phase': 'discovering', 'started_at': timefmt.now()})
+    atomic_json(state / 'progress.json', {'phase': 'discovering', 'started_at': timefmt.now()}, sync=False)
     try:
         scope_digest = sha256_hex(canonical({'source': settings['source'], 'rules': settings['rules']}))
-        cached = read_json(state / 'discovery-cache.json', {})
-        cache = cached.get('entries', {}) if cached.get('scope_digest') == scope_digest else {}
+        cache_path = state / 'discovery-cache.json'
+        cached = read_json(cache_path, {})
+        has_valid_cache = cache_path.exists() and cached.get('scope_digest') == scope_digest
+        cache = cached.get('entries', {}) if has_valid_cache else {}
+        cache_before = json.dumps(cache, sort_keys=True, separators=(',', ':')) if has_valid_cache else None
         runs, memberships, provenance, quarantine = discover(settings, cache)
-        atomic_json(state / 'discovery-cache.json', {'scope_digest': scope_digest, 'entries': cache})
+        if not has_valid_cache or json.dumps(cache, sort_keys=True, separators=(',', ':')) != cache_before:
+            atomic_json(cache_path, {'scope_digest': scope_digest, 'entries': cache}, compact=True, sync=False)
         # A lost or newly conflicting established member is an observation
         # failure, not permission to silently drop it from the trail.
         for objective in cfg.objectives:
@@ -536,12 +556,14 @@ def _tick(cfg, settings, now, owner_cache=None, recover_invalid_export=False):
         objectives.append(replace(objective, run_store=store, annotation=annotation, binding_sha256=binding))
     destination.parent.mkdir(parents=True, exist_ok=True)
     discovery_seconds = round(time.monotonic() - started, 3)
-    atomic_json(state / 'progress.json', {'phase': 'publishing', 'started_at': now, 'discovery_seconds': discovery_seconds})
+    atomic_json(state / 'progress.json', {'phase': 'publishing', 'started_at': now, 'discovery_seconds': discovery_seconds}, sync=False)
     if owner_cache is not None:
         owner_cache['versions'] = {}  # Recheck the owner pin once per cycle.
     doc = publication.refresh(replace(cfg, objectives=objectives), destination, now, owner_cache=owner_cache,
                               recover_invalid_export=recover_invalid_export)
-    atomic_bytes(destination.parent / 'trails-report.md', report.render(readmodel.show(doc, now)))
+    trails_report = destination.parent / 'trails-report.md'
+    if not trails_report.exists() or doc['snapshot_id'] != previous.get('snapshot_id'):
+        atomic_bytes(trails_report, report.render(readmodel.show(doc, now)), sync=False)
     with publication.writer_lock(state / 'registrations'):
         sessions = project_sessions(settings, timefmt.now())
     from . import handoffs
@@ -559,8 +581,8 @@ def _tick(cfg, settings, now, owner_cache=None, recover_invalid_export=False):
               'session_status': sessions['status'], 'handoff_status': handoff_status['status']}
     status['discovery_seconds'] = discovery_seconds
     status['cycle_seconds'] = round(time.monotonic() - started, 3)
-    atomic_json(state / 'status.json', status)
-    atomic_json(state / 'progress.json', {'phase': 'idle', 'finished_at': timefmt.now()})
+    atomic_json(state / 'status.json', status, sync=False)
+    atomic_json(state / 'progress.json', {'phase': 'idle', 'finished_at': timefmt.now()}, sync=False)
     return status
 
 
