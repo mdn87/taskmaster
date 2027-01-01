@@ -62,7 +62,26 @@ def validate(value):
     return value
 
 
-def reconcile(previous, bindings, feed, overrides, now, status, max_age, *, ended=(), ended_bindings=(), live_observed_at=None):
+def _prune_sessions(rows, overrides, now, *, retain_days=None, max_sessions=MAX_SESSIONS):
+    """Evict oldest inactive, non-overridden sessions to enforce retention and hard bounds."""
+    protected = lambda row: row['active'] or row['run_id'] in overrides
+    if retain_days is not None:
+        cutoff_seconds = retain_days * 86400
+        for run_id in list(rows):
+            row = rows[run_id]
+            if not protected(row) and timefmt.seconds_between(row['last_seen_at'], now) > cutoff_seconds:
+                del rows[run_id]
+    cap = min(MAX_SESSIONS, max_sessions) if max_sessions is not None else MAX_SESSIONS
+    if len(rows) > cap:
+        evictable = sorted(
+            (row for row in rows.values() if not protected(row)),
+            key=lambda row: (row['last_seen_at'], row['run_id']),
+        )
+        for row in evictable[:max(0, len(rows) - cap)]:
+            rows.pop(row['run_id'], None)
+
+
+def reconcile(previous, bindings, feed, overrides, now, status, max_age, *, ended=(), ended_bindings=(), live_observed_at=None, retain_days=None, max_sessions=MAX_SESSIONS):
     if previous is not None:
         validate(previous)
         if now < previous['evaluated_at']:
@@ -113,8 +132,33 @@ def reconcile(previous, bindings, feed, overrides, now, status, max_age, *, ende
         if current and run_id in observations:
             current['last_seen_at'] = max(current['last_seen_at'], observed_at)
         row['objective'], row['provenance'] = target, provenance
-    return validate({'schema': 'taskmaster.registry/v1', 'evaluated_at': now, 'max_age_seconds': max_age,
-                     'status': status, 'sessions': sorted(rows.values(), key=lambda row: row['run_id'])})
+    _prune_sessions(rows, overrides, now, retain_days=retain_days, max_sessions=max_sessions)
+    result = {'schema': 'taskmaster.registry/v1', 'evaluated_at': now, 'max_age_seconds': max_age,
+              'status': status, 'sessions': sorted(rows.values(), key=lambda row: row['run_id'])}
+    while len((json.dumps(result, indent=2, ensure_ascii=True) + '\n').encode('ascii')) > MAX_BYTES:
+        evictable = sorted(
+            (row for row in rows.values() if not (row['active'] or row['run_id'] in overrides)),
+            key=lambda row: (row['last_seen_at'], row['run_id']),
+        )
+        if not evictable:
+            break
+        rows.pop(evictable[0]['run_id'], None)
+        result['sessions'] = sorted(rows.values(), key=lambda row: row['run_id'])
+    return validate(result)
+
+
+def structural_fingerprint(value):
+    """Compare registry structure ignoring volatile per-tick evaluation/heartbeat timestamps."""
+    if not isinstance(value, dict):
+        return None
+    return [
+        (
+            row['run_id'], row['provider'], row['session_id'], row['objective'],
+            row['provenance'], row['active'], row['first_seen_at'],
+            [(a['objective'], a['provenance'], a['registered_at'], a['ended_at']) for a in row['assignments']],
+        )
+        for row in value.get('sessions', [])
+    ]
 
 
 def for_trail(value, trail):

@@ -130,7 +130,8 @@ def execute(config_path, text):
             current = watch.project_sessions(settings, timefmt.now())
             if not all_sessions:
                 return current
-            history = watch.read_session_registry(state / 'session-registry.json')
+            history = (watch.read_session_registry(Path(settings['export']).parent / 'registry.json')
+           or watch.read_session_registry(state / 'session-registry.json'))
             if trail:
                 history = session_registry.for_trail(history, trail)
             return session_registry.render(history) if output_format == 'report' else history
@@ -149,7 +150,8 @@ def execute(config_path, text):
             raise watch.WatchError('invalid session id')
         before = watch.project_sessions(settings, timefmt.now())
         live = before['status'] == 'current' and any(row['run_id'] == session for row in before['sessions'])
-        history = watch.read_session_registry(state / 'session-registry.json')
+        history = (watch.read_session_registry(Path(settings['export']).parent / 'registry.json')
+           or watch.read_session_registry(state / 'session-registry.json'))
         known = history is not None and any(row['run_id'] == session for row in history['sessions'])
         if not live and (not known or command == 'auto'):
             raise watch.WatchError('automatic detection needs a live session; use/clear also accept registered historical sessions')
@@ -167,6 +169,7 @@ def execute(config_path, text):
         watch.atomic_json(path, registry)
         result = watch.project_sessions(settings, timefmt.now())
         if not live:
-            history = watch.read_session_registry(state / 'session-registry.json')
+            history = (watch.read_session_registry(Path(settings['export']).parent / 'registry.json')
+           or watch.read_session_registry(state / 'session-registry.json'))
             return {**history, 'sessions': [row for row in history['sessions'] if row['run_id'] == session]}
         return result

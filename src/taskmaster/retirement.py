@@ -19,7 +19,8 @@ TERMINAL = {'completed', 'failed_precondition', 'failed_transport', 'cancelled',
 def plan(cfg, settings, now):
     """Read-only candidate with activity evidence, or fail without changing registrations."""
     from .workspaces import WorkspaceError
-    history = watch.read_session_registry(Path(settings['state_dir']) / 'session-registry.json')
+    history = (watch.read_session_registry(Path(settings['export']).parent / 'registry.json')
+               or watch.read_session_registry(Path(settings['state_dir']) / 'session-registry.json'))
     if (history is None or history['status'] != 'current'
             or not 0 <= timefmt.seconds_between(history['evaluated_at'], now) <= history['max_age_seconds']):
         raise WorkspaceError('capacity retirement needs current session observations; refresh Taskmaster first')

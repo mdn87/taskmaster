@@ -28,7 +28,7 @@ TUAN_INTERVAL = 900
 def validate(value, now):
     if not isinstance(value, dict) or set(value) != (KEYS | {'tuan_health'} if value.get('schema') == V2 else KEYS):
         raise ValueError('invalid remote context envelope')
-    if value['schema'] not in (V1, V2) or type(value['max_age_seconds']) is not int or not 1 <= value['max_age_seconds'] <= 60:
+    if value['schema'] not in (V1, V2) or type(value['max_age_seconds']) is not int or not 1 <= value['max_age_seconds'] <= 600:
         raise ValueError('invalid remote context schema or age')
     if value['schema'] == V2 and value['tuan_health'] is not None:
         from . import tuan_health
@@ -136,9 +136,36 @@ def _previous_tuan(destination):
         return None
 
 
+def _collector_interval(cfg):
+    interval = cfg.get('interval_seconds', 15)
+    if type(interval) is not int or not 5 <= interval <= 300:
+        raise ValueError('collector interval_seconds must be 5..300')
+    return interval
+
+
+def _trim_ended_sessions(snapshot, retain_days):
+    if retain_days is None:
+        return
+    if type(retain_days) is not int or not 1 <= retain_days <= 365:
+        raise ValueError('ended_retention_days must be 1..365')
+    ctx = snapshot.get('context')
+    if not isinstance(ctx, dict) or not isinstance(ctx.get('endedSessions'), list):
+        return
+    cutoff = retain_days * 86400
+    obs = snapshot['observed_at']
+    ctx['endedSessions'] = [
+        row for row in ctx['endedSessions']
+        if isinstance(row, dict) and timefmt.is_valid(row.get('observedAt'))
+        and timefmt.seconds_between(row['observedAt'], obs) <= cutoff
+    ]
+
+
 def collect(path):
     from . import watch, publication
     cfg=watch.read_json(Path(path))
+    interval=_collector_interval(cfg)
+    effective_max_age=max(45,min(600,2*interval+15))
+    ended_retention_days=cfg.get('ended_retention_days')
     destination=Path(cfg['destination'])
     destination.parent.mkdir(parents=True,exist_ok=True)
     with publication.writer_lock(destination.parent/'remote-collect'):
@@ -158,6 +185,9 @@ def collect(path):
             if len(raw)>MAX_BYTES:raise ValueError('capture oversized')
             snapshot=validate(loads(raw,max_bytes=MAX_BYTES),timefmt.now())
             if set(snapshot['notes']) != set(request['notes']):raise ValueError('capture scope mismatch')
+            if interval > 15:
+                snapshot['max_age_seconds']=max(snapshot['max_age_seconds'],effective_max_age)
+            _trim_ended_sessions(snapshot,ended_retention_days)
             if tuan is not None:
                 if 'tuan' in request:
                     from . import tuan_health
@@ -165,19 +195,19 @@ def collect(path):
                 else:
                     current=previous
                 snapshot.update(schema=V2,tuan_health=current)
-            watch.atomic_json(destination,snapshot)
+            watch.atomic_json(destination,snapshot,compact=True,sync=False)
             status={'ok':True,'observed_at':snapshot['observed_at'],'error':None}
         except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
             # Explicit unavailable observations prevent old copies appearing fresh.
-            snapshot={'schema':'taskmaster.remote-context/v1','observed_at':timefmt.now(),'max_age_seconds':45,
+            snapshot={'schema':'taskmaster.remote-context/v1','observed_at':timefmt.now(),'max_age_seconds':effective_max_age,
                       'timezone':cfg['timezone'],'dias_status':'unavailable','context':None,
                       'notes':{p:{'status':'unavailable','data':None} for p in cfg['notes']}}
             if tuan is not None:
                 snapshot.update(schema=V2,tuan_health=previous)
-            watch.atomic_json(destination,snapshot)
+            watch.atomic_json(destination,snapshot,compact=True,sync=False)
             status={'ok':False,'observed_at':snapshot['observed_at'],'error':type(exc).__name__}
         status['seconds']=round(time.monotonic()-started,3)
-        watch.atomic_json(destination.with_name('context-transport-status.json'),status)
+        watch.atomic_json(destination.with_name('context-transport-status.json'),status,sync=False)
     if 'apu_review' in cfg:
         from . import apu_transport
         apu_transport.poll(cfg['apu_review'], cfg['command'], destination, Path(path))
@@ -200,10 +230,16 @@ def main(argv=None):
         return 0
     while True:
         start=time.monotonic()
+        interval=15
+        try:
+            from . import watch
+            interval=_collector_interval(watch.read_json(Path(a.config)))
+        except Exception:
+            pass
         try:result=collect(a.config)
         except Exception as exc:result={'ok':False,'error':type(exc).__name__}
         print(json.dumps(result),flush=True)
         if a.once:return 0 if result['ok'] else 1
-        time.sleep(max(1,15-(time.monotonic()-start)))
+        time.sleep(max(1,interval-(time.monotonic()-start)))
 
 if __name__=='__main__':raise SystemExit(main())
